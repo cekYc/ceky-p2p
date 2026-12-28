@@ -1,69 +1,80 @@
-//! Custom tracing subscriber to capture logs for the TUI.
+//! Captures `tracing` events for the dashboard.
 
-use crossbeam::channel::Sender;
-use tracing_core::{Event, Subscriber};
-use tracing_subscriber::{layer::Context, Layer};
 use chrono::Local;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use std::fmt::Write;
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::Context;
 
-#[derive(Clone, Debug)]
-pub struct LogMessage {
-    pub timestamp: String,
-    pub level: String,
-    pub target: String,
-    pub message: String,
+/// Lines kept while nobody reads them. Further lines are dropped.
+const QUEUE: usize = 1024;
+
+#[derive(Debug, Clone)]
+pub struct LogLine {
+    pub time: String,
+    pub level: Level,
+    pub text: String,
 }
 
-pub struct TuiLoggerLayer {
-    sender: Sender<LogMessage>,
+/// A `tracing` layer that hands formatted events to a channel.
+pub struct LogLayer {
+    lines: Sender<LogLine>,
 }
 
-impl TuiLoggerLayer {
-    pub fn new(sender: Sender<LogMessage>) -> Self {
-        Self { sender }
+impl LogLayer {
+    pub fn new() -> (Self, Receiver<LogLine>) {
+        let (lines, receiver) = bounded(QUEUE);
+        (Self { lines }, receiver)
     }
 }
 
-impl<S> Layer<S> for TuiLoggerLayer
-where
-    S: Subscriber,
-{
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        let mut visitor = StringVisitor::new();
-        event.record(&mut visitor);
-
-        let log = LogMessage {
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            level: event.metadata().level().to_string(),
-            target: event.metadata().target().to_string(),
-            message: visitor.message,
-        };
-
-        let _ = self.sender.try_send(log);
+impl<S: Subscriber> Layer<S> for LogLayer {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let mut text = LineBuilder::default();
+        event.record(&mut text);
+        let _ = self.lines.try_send(LogLine {
+            time: Local::now().format("%H:%M:%S").to_string(),
+            level: *event.metadata().level(),
+            text: text.message + &text.fields,
+        });
     }
 }
 
-struct StringVisitor {
+/// Collects the message first and the other fields as ` name=value` after it.
+#[derive(Default)]
+struct LineBuilder {
     message: String,
+    fields: String,
 }
 
-impl StringVisitor {
-    fn new() -> Self {
-        Self {
-            message: String::new(),
-        }
+impl Visit for LineBuilder {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        let _ = match field.name() {
+            "message" => write!(self.message, "{value:?}"),
+            name => write!(self.fields, " {name}={value:?}"),
+        };
     }
 }
 
-impl tracing_core::field::Visit for StringVisitor {
-    fn record_debug(&mut self, field: &tracing_core::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{:?}", value);
-            // strip quotes from debug format if any, but it's fine for now
-            if self.message.starts_with('"') && self.message.ends_with('"') {
-                self.message = self.message[1..self.message.len()-1].to_string();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn message_comes_first_and_a_full_queue_does_not_block() {
+        let (layer, lines) = LogLayer::new();
+        let subscriber = tracing_subscriber::registry().with(layer);
+        tracing::subscriber::with_default(subscriber, || {
+            for port in 0..QUEUE + 10 {
+                tracing::warn!(port, "listening");
             }
-        } else {
-            self.message.push_str(&format!(" {}={:?}", field.name(), value));
-        }
+        });
+        let first = lines.recv().unwrap();
+        assert_eq!(first.text, "listening port=0");
+        assert_eq!(first.level, Level::WARN);
+        assert_eq!(lines.len(), QUEUE - 1);
     }
 }

@@ -1,19 +1,16 @@
 [package]
 name = "ceky-telemetry"
+description = "Terminal dashboard for a cekyP2P node"
 version.workspace = true
 edition.workspace = true
-authors.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-chrono = "0.4.44"
-crossbeam.workspace = true
-crossterm = "0.29.0"
-ratatui = "0.30.0"
+chrono = "0.4"
+crossbeam-channel.workspace = true
+ratatui = "0.30"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
-tracing-core = "0.1.36"
 tracing-subscriber.workspace = true
-serde = { version = "1.0.228", features = ["derive"] }

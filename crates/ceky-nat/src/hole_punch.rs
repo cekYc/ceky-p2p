@@ -22,7 +22,7 @@
 use crate::NatError;
 use std::net::SocketAddr;
 use tokio::net::UdpSocket;
-use tokio::time::{timeout, Duration, Instant};
+use tokio::time::{Duration, Instant, timeout};
 use tracing::{debug, info, trace, warn};
 
 /// Hole punch configuration.
@@ -71,9 +71,7 @@ pub struct HolePuncher {
 impl HolePuncher {
     /// Create a new hole puncher with default config.
     pub fn new() -> Self {
-        Self {
-            config: HolePunchConfig::default(),
-        }
+        Self { config: HolePunchConfig::default() }
     }
 
     /// Create with custom config.

@@ -87,14 +87,14 @@ pub struct PromotionCriteria {
 impl Default for PromotionCriteria {
     fn default() -> Self {
         Self {
-            candidate_uptime: Duration::from_secs(3600),        // 1 hour
-            supernode_uptime: Duration::from_secs(4 * 3600),    // 4 hours
-            elite_uptime: Duration::from_secs(24 * 3600),       // 24 hours
+            candidate_uptime: Duration::from_secs(3600),     // 1 hour
+            supernode_uptime: Duration::from_secs(4 * 3600), // 4 hours
+            elite_uptime: Duration::from_secs(24 * 3600),    // 24 hours
             min_success_rate: 0.95,
             max_avg_latency_ms: 100.0,
             min_successes: 100,
             elite_min_successes: 1000,
-            observation_period: Duration::from_secs(1800),       // 30 min
+            observation_period: Duration::from_secs(1800), // 30 min
         }
     }
 }
@@ -162,11 +162,7 @@ pub struct SuperNodeManager {
 impl SuperNodeManager {
     /// Create a new SuperNode manager.
     pub fn new(criteria: PromotionCriteria, max_tracked: usize) -> Self {
-        Self {
-            criteria,
-            nodes: HashMap::new(),
-            max_tracked,
-        }
+        Self { criteria, nodes: HashMap::new(), max_tracked }
     }
 
     /// Create with default criteria.
@@ -182,10 +178,7 @@ impl SuperNodeManager {
         success: bool,
         latency_ms: Option<f64>,
     ) {
-        let info = self
-            .nodes
-            .entry(peer_id)
-            .or_insert_with(|| SuperNodeInfo::new(peer_id, addr));
+        let info = self.nodes.entry(peer_id).or_insert_with(|| SuperNodeInfo::new(peer_id, addr));
 
         info.addr = addr;
         if success {
@@ -250,7 +243,9 @@ impl SuperNodeManager {
         let success_rate = info.success_rate();
 
         // Demotion check: if success rate drops below threshold, demote
-        if success_rate < criteria.min_success_rate && info.total_successes + info.total_failures > 10 {
+        if success_rate < criteria.min_success_rate
+            && info.total_successes + info.total_failures > 10
+        {
             return SuperNodeTier::Regular;
         }
 
@@ -278,9 +273,7 @@ impl SuperNodeManager {
         }
 
         // Candidate
-        if uptime >= criteria.candidate_uptime
-            && success_rate >= criteria.min_success_rate
-        {
+        if uptime >= criteria.candidate_uptime && success_rate >= criteria.min_success_rate {
             return SuperNodeTier::Candidate;
         }
 
@@ -289,29 +282,19 @@ impl SuperNodeManager {
 
     /// Get all nodes of a specific tier.
     pub fn nodes_by_tier(&self, tier: SuperNodeTier) -> Vec<&SuperNodeInfo> {
-        self.nodes
-            .values()
-            .filter(|n| n.tier == tier)
-            .collect()
+        self.nodes.values().filter(|n| n.tier == tier).collect()
     }
 
     /// Get all relay-capable nodes (SuperNode + Elite).
     pub fn relay_capable(&self) -> Vec<&SuperNodeInfo> {
-        self.nodes
-            .values()
-            .filter(|n| n.tier.can_relay())
-            .collect()
+        self.nodes.values().filter(|n| n.tier.can_relay()).collect()
     }
 
     /// Get the best relay node (highest success rate among relay-capable).
     pub fn best_relay(&self) -> Option<&SuperNodeInfo> {
-        self.relay_capable()
-            .into_iter()
-            .max_by(|a, b| {
-                a.success_rate()
-                    .partial_cmp(&b.success_rate())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        self.relay_capable().into_iter().max_by(|a, b| {
+            a.success_rate().partial_cmp(&b.success_rate()).unwrap_or(std::cmp::Ordering::Equal)
+        })
     }
 
     /// Get node info by PeerId.
@@ -371,13 +354,7 @@ impl SuperNodeManager {
             }
         }
 
-        SuperNodeStats {
-            total_tracked: self.nodes.len(),
-            regular,
-            candidate,
-            supernode,
-            elite,
-        }
+        SuperNodeStats { total_tracked: self.nodes.len(), regular, candidate, supernode, elite }
     }
 }
 
@@ -396,11 +373,7 @@ impl std::fmt::Display for SuperNodeStats {
         write!(
             f,
             "SuperNodes[{} tracked: {} regular, {} candidate, {} super, {} elite]",
-            self.total_tracked,
-            self.regular,
-            self.candidate,
-            self.supernode,
-            self.elite,
+            self.total_tracked, self.regular, self.candidate, self.supernode, self.elite,
         )
     }
 }

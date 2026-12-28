@@ -6,19 +6,18 @@
 //! ```text
 //! Our PeerId: 0xABCD...
 //!
-//! Bucket[0]:   Distance 2^0   (1 bit diff)   — closest peers
-//! Bucket[1]:   Distance 2^1   (2 bit diff)
-//! ...
-//! Bucket[255]: Distance 2^255 (all bits diff) — furthest peers
+//! Bucket[0]:   distance 1               — closest possible peer
+//! Bucket[i]:   distance 2^i .. 2^(i+1)
+//! Bucket[255]: distance 2^255 and more  — the far half of the id space
 //!
-//! Each bucket: [PeerInfo; K] where K=20 (standard Kademlia)
+//! Each bucket holds up to K = 20 peers (standard Kademlia).
 //! ```
 
-use crate::peer_info::{PeerInfo, PeerState};
 use crate::DhtError;
+use crate::peer_info::{PeerInfo, PeerState};
 use ceky_crypto::PeerId;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::{debug, trace};
 
 /// Standard Kademlia K parameter (peers per bucket).
@@ -45,16 +44,11 @@ enum InsertOutcome {
 struct KBucket {
     /// Peers in this bucket, ordered by last-seen (most recent at the end).
     peers: Vec<PeerInfo>,
-    /// Last time this bucket was refreshed.
-    last_refresh: Instant,
 }
 
 impl KBucket {
     fn new() -> Self {
-        Self {
-            peers: Vec::with_capacity(K),
-            last_refresh: Instant::now(),
-        }
+        Self { peers: Vec::new() }
     }
 
     /// Number of peers in this bucket.
@@ -99,6 +93,9 @@ impl KBucket {
         if let Some(idx) = self.find(&peer.peer_id) {
             self.peers[idx].addr = peer.addr;
             self.peers[idx].touch();
+            if !self.peers[idx].is_usable() {
+                self.peers[idx].state = PeerState::Discovered;
+            }
             // Move to end (most recently seen)
             let p = self.peers.remove(idx);
             self.peers.push(p);
@@ -122,70 +119,21 @@ impl KBucket {
         Err(())
     }
 
-    /// Find the best candidate for eviction (dead/suspect with lowest score).
+    /// The dead or suspect peer with the lowest score, if any.
     fn find_eviction_candidate(&self) -> Option<usize> {
-        let mut best_idx = None;
-        let mut best_score = f64::MAX;
-
-        for (i, peer) in self.peers.iter().enumerate() {
-            match peer.state {
-                PeerState::Dead => {
-                    // Dead peers are always evictable
-                    let score = peer.score.composite_score();
-                    if score < best_score {
-                        best_score = score;
-                        best_idx = Some(i);
-                    }
-                }
-                PeerState::Suspect => {
-                    let score = peer.score.composite_score();
-                    if score < best_score {
-                        best_score = score;
-                        best_idx = Some(i);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        best_idx
+        self.peers
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| matches!(p.state, PeerState::Dead | PeerState::Suspect))
+            .min_by(|(_, a), (_, b)| {
+                a.score.composite_score().total_cmp(&b.score.composite_score())
+            })
+            .map(|(index, _)| index)
     }
 
     /// Remove a peer by PeerId.
     fn remove(&mut self, peer_id: &PeerId) -> Option<PeerInfo> {
-        if let Some(idx) = self.find(peer_id) {
-            Some(self.peers.remove(idx))
-        } else {
-            None
-        }
-    }
-
-    /// Get the N closest peers to a target, sorted by score (best first).
-    #[allow(dead_code)]
-    fn closest_peers(&self) -> Vec<&PeerInfo> {
-        let mut peers: Vec<&PeerInfo> = self
-            .peers
-            .iter()
-            .filter(|p| p.is_usable())
-            .collect();
-        peers.sort_by(|a, b| {
-            b.score
-                .composite_score()
-                .partial_cmp(&a.score.composite_score())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        peers
-    }
-
-    /// Mark this bucket as refreshed.
-    #[allow(dead_code)]
-    fn mark_refreshed(&mut self) {
-        self.last_refresh = Instant::now();
-    }
-
-    /// How long since this bucket was last refreshed.
-    fn time_since_refresh(&self) -> Duration {
-        self.last_refresh.elapsed()
+        if let Some(idx) = self.find(peer_id) { Some(self.peers.remove(idx)) } else { None }
     }
 }
 
@@ -209,11 +157,7 @@ impl RoutingTable {
         for _ in 0..NUM_BUCKETS {
             buckets.push(KBucket::new());
         }
-        Self {
-            local_id,
-            buckets,
-            total_peers: 0,
-        }
+        Self { local_id, buckets, total_peers: 0 }
     }
 
     /// Get our own PeerId.
@@ -238,9 +182,9 @@ impl RoutingTable {
             return Ok(false);
         }
 
-        let bucket_idx = self.bucket_index(&peer_id).ok_or(DhtError::InvalidKey {
-            reason: "same as local ID".into(),
-        })?;
+        let bucket_idx = self
+            .bucket_index(&peer_id)
+            .ok_or(DhtError::InvalidKey { reason: "same as local ID".into() })?;
 
         let peer = PeerInfo::new(peer_id, addr);
         match self.buckets[bucket_idx].insert_or_update(peer) {
@@ -267,11 +211,7 @@ impl RoutingTable {
                 trace!(peer_id = %peer_id, "peer updated in routing table");
                 Ok(false)
             }
-            Err(()) => {
-                Err(DhtError::BucketFull {
-                    bucket: bucket_idx,
-                })
-            }
+            Err(()) => Err(DhtError::BucketFull { bucket: bucket_idx }),
         }
     }
 
@@ -325,40 +265,19 @@ impl RoutingTable {
         }
 
         // Sort by XOR distance (ascending — closest first)
-        all_peers.sort_by(|a, b| a.1.cmp(&b.1));
+        all_peers.sort_by_key(|(_, distance)| *distance);
 
-        all_peers
-            .into_iter()
-            .take(count)
-            .map(|(peer, _)| peer)
-            .collect()
+        all_peers.into_iter().take(count).map(|(peer, _)| peer).collect()
     }
 
     /// Get all peers in the routing table.
     pub fn all_peers(&self) -> Vec<&PeerInfo> {
-        self.buckets
-            .iter()
-            .flat_map(|b| b.peers.iter())
-            .collect()
+        self.buckets.iter().flat_map(|b| b.peers.iter()).collect()
     }
 
     /// Get all active peers (usable for queries).
     pub fn active_peers(&self) -> Vec<&PeerInfo> {
-        self.buckets
-            .iter()
-            .flat_map(|b| b.peers.iter())
-            .filter(|p| p.is_usable())
-            .collect()
-    }
-
-    /// Find buckets that need refreshing (haven't been queried recently).
-    pub fn stale_buckets(&self, max_age: Duration) -> Vec<usize> {
-        self.buckets
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| !b.is_empty() && b.time_since_refresh() > max_age)
-            .map(|(i, _)| i)
-            .collect()
+        self.buckets.iter().flat_map(|b| b.peers.iter()).filter(|p| p.is_usable()).collect()
     }
 
     /// Mark a peer as active (responded to a query).
@@ -437,11 +356,7 @@ impl std::fmt::Display for RoutingStats {
         write!(
             f,
             "RT[{} peers in {} buckets: {} active, {} suspect, {} discovered]",
-            self.total_peers,
-            self.non_empty_buckets,
-            self.active,
-            self.suspect,
-            self.discovered,
+            self.total_peers, self.non_empty_buckets, self.active, self.suspect, self.discovered,
         )
     }
 }
@@ -586,16 +501,8 @@ mod tests {
         let local = PeerId::from_bytes([0u8; 32]);
         let mut rt = RoutingTable::new(local);
 
-        // We need K+1 peers that all land in the SAME bucket.
-        // bucket_index = (byte_idx * 8) + (7 - leading_zeros)
-        // If we XOR with local=[0;32], distance = peer_id itself.
-        // For all peers to land in same bucket, they need the same
-        // highest set bit position in the XOR distance.
-        //
-        // Let's use byte[0] = 0x01, and vary lower bytes.
-        // XOR distance = peer_id (since local is all zeros).
-        // Highest set bit: byte[0]=0x01 → byte_idx=0, bit=0 → bucket 0.
-        // As long as byte[0] stays 0x01 and no higher byte changes, same bucket.
+        // The local id is all zeros, so the distance to a peer is its id.
+        // Ids sharing the same highest set bit land in the same bucket.
 
         for i in 0..K {
             let mut bytes = [0u8; 32];

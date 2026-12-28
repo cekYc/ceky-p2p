@@ -1,43 +1,40 @@
 //! # ceky-protocol
 //!
-//! Binary wire protocol for cekyP2P network.
+//! The cekyP2P wire format: a fixed binary header followed by a payload,
+//! protected by CRC32C, plus the typed messages carried in those payloads.
 //!
-//! Zero-copy frame encoding/decoding with CRC32C integrity checks.
-//! Every byte is accounted for — no JSON, no HTTP, no waste.
-//!
-//! ## Wire Format
 //! ```text
-//! ┌──────────┬──────┬──────┬───────┬────────────────┬────────────┬──────────┬─────────┐
-//! │ Magic 2B │ V 1B │ T 1B │ F 1B  │ PayloadLen 4B  │ ReqId 8B   │ CRC32 4B │ Payload │
-//! └──────────┴──────┴──────┴───────┴────────────────┴────────────┴──────────┴─────────┘
-//! Header: 20 bytes fixed
+//! ┌──────────┬──────┬──────┬──────┬───────────────┬───────────┬───────────┬─────────┐
+//! │ Magic 2B │ V 1B │ T 1B │ F 1B │ PayloadLen 4B │ ReqId 8B  │ CRC32C 4B │ Payload │
+//! └──────────┴──────┴──────┴──────┴───────────────┴───────────┴───────────┴─────────┘
 //! ```
 
 pub mod codec;
 pub mod error;
+pub mod frame;
+pub mod message;
 pub mod transfer;
-pub mod types;
-pub mod dht;
+mod wire;
 
 pub use codec::FrameCodec;
-pub use error::ProtocolError;
-pub use transfer::{
-	bitmap_is_missing, bitmap_len, bitmap_set_missing, compute_total_chunks, ChunkAckStatus,
-	FileAccept, FileCancel, FileCancelReason, FileChunk, FileChunkAck, FileComplete, FileOffer,
-	FileReject, FileRejectReason, TransferError, TransferId,
-};
-pub use dht::{FindNode, FindNodeResp, DhtError};
-pub use types::{Flags, Frame, FrameHeader, MessageType};
+pub use error::{DecodeError, ProtocolError};
+pub use frame::{Flags, Frame, MessageType};
 
-/// Protocol magic bytes: 0xCE4B ("CEKY" tribute)
+/// Protocol magic bytes: 0xCE4B ("CEKY" tribute).
 pub const MAGIC: u16 = 0xCE4B;
 
-/// Current protocol version
-pub const VERSION: u8 = 1;
+/// Current protocol version.
+///
+/// Version 2 authenticates the PeerId during the handshake and is not
+/// compatible with version 1 nodes.
+pub const VERSION: u8 = 2;
 
-/// Fixed header size in bytes
-/// magic(2) + version(1) + type(1) + flags(1) + payload_len(4) + request_id(8) + checksum(4) = 21
+/// Fixed header size in bytes:
+/// magic(2) + version(1) + type(1) + flags(1) + payload_len(4) + request_id(8) + checksum(4).
 pub const HEADER_SIZE: usize = 21;
 
-/// Maximum payload size (16 MB)
-pub const MAX_PAYLOAD_SIZE: u32 = 16 * 1024 * 1024;
+/// Largest payload a frame may carry.
+pub const MAX_PAYLOAD_SIZE: usize = 1024 * 1024;
+
+/// Largest payload accepted from a peer that has not authenticated yet.
+pub const MAX_HANDSHAKE_PAYLOAD_SIZE: usize = 1024;

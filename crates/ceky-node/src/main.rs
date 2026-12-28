@@ -1,129 +1,101 @@
-use anyhow::Result;
+//! The `ceky-node` command line program.
+
+mod api;
+mod monitor;
+mod settings;
+
+use anyhow::{Context, Result};
+use ceky_telemetry::{LogLayer, run_dashboard};
 use clap::Parser;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use monitor::Monitor;
+use settings::{Cli, Settings};
+use std::io::IsTerminal;
 use std::sync::Arc;
-use tracing::info;
-
-use ceky_node::config::{ConfigFile, ResolvedConfig};
-use ceky_protocol::MAGIC;
-
-#[cfg(feature = "custom-allocator")]
-use mimalloc::MiMalloc;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+use tracing_subscriber::{EnvFilter, prelude::*};
 
 #[cfg(feature = "custom-allocator")]
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// cekyP2P node — zero-dependency P2P network.
-#[derive(Parser, Debug)]
-#[command(name = "ceky-node", version, about = "Decentralized P2P network node")]
-pub struct Cli {
-    /// Path to config file.
-    #[arg(short = 'c', long, default_value = "ceky.toml")]
-    config: PathBuf,
+#[tokio::main]
+async fn main() -> Result<()> {
+    let settings = Settings::load(Cli::parse())?;
+    // The dashboard needs a terminal. Without one, e.g. under systemd, log.
+    let dashboard = !settings.daemon && std::io::stdout().is_terminal();
 
-    /// TCP listen address.
-    #[arg(short = 't', long)]
-    tcp_addr: Option<SocketAddr>,
-
-    /// UDP listen address.
-    #[arg(short = 'u', long)]
-    udp_addr: Option<SocketAddr>,
-
-    /// Path to identity key file. Generated on first run.
-    #[arg(short = 'k', long)]
-    key_file: Option<PathBuf>,
-
-    /// Seed node addresses to bootstrap from (comma-separated).
-    #[arg(short = 's', long, value_delimiter = ',')]
-    seeds: Option<Vec<SocketAddr>>,
-
-    /// Maximum concurrent connections.
-    #[arg(long)]
-    max_connections: Option<usize>,
-
-    /// Log level (trace, debug, info, warn, error).
-    #[arg(short = 'l', long)]
-    log_level: Option<String>,
-
-    /// Skip NAT detection at startup.
-    #[arg(long, default_value = "false")]
-    skip_nat: bool,
-
-    /// API server port (Sidecar mode).
-    #[arg(long)]
-    api_port: Option<u16>,
-
-    /// API token for authentication.
-    #[arg(long)]
-    api_key: Option<String>,
-
-    /// Run as a background daemon without TUI.
-    #[arg(long, default_value = "false")]
-    daemon: bool,
-}
-
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-
-    // Parse config file if exists
-    let config_file = ConfigFile::load_from_file(&cli.config).unwrap_or_else(|e| {
-        println!("Warning: Failed to parse config file {}: {}", cli.config.display(), e);
-        ConfigFile::default()
-    });
-
-    let config = ResolvedConfig::merge(
-        cli.tcp_addr,
-        cli.udp_addr,
-        cli.key_file,
-        cli.seeds,
-        cli.max_connections,
-        cli.log_level,
-        cli.skip_nat,
-        cli.api_port,
-        cli.api_key,
-        cli.daemon,
-        config_file,
-    );
-
-    let (log_tx, log_rx) = crossbeam::channel::unbounded();
-    let metrics = Arc::new(ceky_telemetry::GlobalMetrics::new());
-
-    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
-    
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.log_level));
-
-    if config.daemon {
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(tracing_subscriber::fmt::layer())
-            .init();
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(&settings.log_level))
+        .context("invalid log level")?;
+    let registry = tracing_subscriber::registry().with(filter);
+    let logs = if dashboard {
+        let (layer, logs) = LogLayer::new();
+        registry.with(layer).init();
+        Some(logs)
     } else {
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(ceky_telemetry::TuiLoggerLayer::new(log_tx))
-            .init();
+        registry.with(tracing_subscriber::fmt::layer()).init();
+        None
+    };
+
+    let (node, events) = ceky_node::start(settings.node).await?;
+    info!(address = %node.address().await, "share this address to be contacted");
+
+    let stop = CancellationToken::new();
+    let monitor = Arc::new(Monitor::new(node.clone()));
+    tokio::spawn(monitor.clone().run(events));
+
+    match settings.api_key {
+        Some(key) => {
+            let api = api::serve(settings.api_port, key, monitor.clone()).await?;
+            tokio::spawn(api);
+        }
+        None => info!("HTTP API disabled, set --api-key to enable it"),
     }
 
-    info!("ceky-node v{}", env!("CARGO_PKG_VERSION"));
-    info!("protocol magic: 0x{:04X}", MAGIC);
+    let dashboard = logs.map(|logs| {
+        let (snapshots, stop) = (monitor.watch(stop.clone()), stop.clone());
+        tokio::task::spawn_blocking(move || {
+            let result = run_dashboard(snapshots, logs, stop.clone());
+            stop.cancel();
+            result
+        })
+    });
 
-    // Build and run the async runtime
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("ceky-worker")
-        .build()?;
+    tokio::select! {
+        () = stop.cancelled() => {}
+        () = interrupted() => info!("shutting down"),
+    }
+    stop.cancel();
+    node.shutdown().await;
+    if let Some(dashboard) = dashboard {
+        dashboard.await?.context("the dashboard failed, try --daemon")?;
+    }
+    Ok(())
+}
 
-    let tui_metrics = Arc::clone(&metrics);
-    rt.block_on(async move {
-        let handle = ceky_node::node::start_node(config, tui_metrics, log_rx).await?;
-        
-        tokio::signal::ctrl_c().await?;
-        info!("Received Ctrl-C, shutting down...");
-        handle.shutdown_token.cancel();
-        
-        Ok(())
-    })
+/// Wait for Ctrl-C, or a termination request from a service manager.
+async fn interrupted() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            warn!(error = %e, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }

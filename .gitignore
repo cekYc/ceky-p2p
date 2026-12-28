@@ -1,5 +1,4 @@
 /target
-Cargo.lock
 *.pdb
 
 # OS files
@@ -18,3 +17,6 @@ Thumbs.db
 
 
 docs
+# Node data
+*.key
+downloads/

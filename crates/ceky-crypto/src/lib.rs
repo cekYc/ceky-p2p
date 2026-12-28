@@ -1,33 +1,27 @@
 //! # ceky-crypto
 //!
-//! Zero-trust identity system and Noise protocol handshake for cekyP2P.
+//! Node identity and encrypted sessions for cekyP2P.
 //!
-//! ## Architecture
 //! ```text
-//! ┌─────────────────────────────────┐
-//! │         Node Identity           │
-//! ├─────────────────────────────────┤
-//! │  Ed25519 Keypair (long-term)    │  ← Permanent identity
-//! │  X25519 Static Key (Noise)      │  ← Noise handshake key
-//! │  PeerId = SHA-256(Ed25519 PK)   │  ← 32-byte unique ID
-//! │  Ed25519 Sig over X25519 PK     │  ← Identity binding proof
-//! └─────────────────────────────────┘
-//!          │
-//!          ▼
-//! ┌─────────────────────────────────┐
-//! │     Noise XX Handshake          │
-//! │  → Encrypted Tunnel             │
-//! │  → ChaChaPoly1305 session keys  │
-//! │  → Forward secrecy              │
-//! └─────────────────────────────────┘
+//! Identity (long-term, on disk)
+//!   Ed25519 key ── PeerId = SHA-256(public key)
+//!   X25519 key  ── used by the handshake, signed by the Ed25519 key
+//!        │
+//!        ▼
+//! Noise XX handshake ── both sides prove who they are, ephemeral keys
+//!        │              give forward secrecy
+//!        ▼
+//! Session ── ChaCha20-Poly1305, one key per direction, replay protection
 //! ```
 
 pub mod error;
 pub mod identity;
 pub mod noise;
+pub mod peer_id;
 pub mod session;
 
 pub use error::CryptoError;
-pub use identity::{Identity, PeerId};
-pub use noise::NoiseHandshake;
-pub use session::SecureSession;
+pub use identity::Identity;
+pub use noise::{Established, Initiator, Responder};
+pub use peer_id::PeerId;
+pub use session::{Opener, Sealer};

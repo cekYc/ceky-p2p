@@ -1,406 +1,381 @@
-//! TransferManager implementation.
+//! [`TransferManager`]: keeps track of transfers and routes messages to them.
 
-use crate::merkle::{calculate_file_hash, hash_chunk};
-use crate::state::{ReceivingState, SendingState, TransferState};
-use ceky_protocol::transfer::{
-    bitmap_is_missing, bitmap_len, bitmap_set_missing, compute_total_chunks, ChunkAckStatus,
-    FileAccept, FileChunk, FileChunkAck, FileOffer, TransferId, FILE_HASH_LEN,
-};
-use ceky_protocol::{Flags, Frame, MessageType};
-use dashmap::DashMap;
-use memmap2::MmapOptions;
-use std::fs::{File, OpenOptions};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use crate::{file_name, receive, send};
+use bytes::Bytes;
+use ceky_crypto::PeerId;
+use ceky_protocol::transfer::{FileChunk, FileOffer, FileProgress, FileRef, TransferId};
+use ceky_protocol::{DecodeError, MessageType};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::debug;
 
-#[derive(Debug, Error)]
-pub enum TransferError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Transfer not found")]
-    NotFound,
-    #[error("Invalid state for operation")]
-    InvalidState,
-    #[error("Hash mismatch")]
-    BadHash,
+/// Offers from one peer that may wait for a decision at the same time.
+const MAX_OPEN_OFFERS: usize = 32;
+
+/// Messages a transfer may have queued. Twice the window, so only a peer that
+/// ignores the window can fill it.
+const QUEUE: usize = 2 * crate::WINDOW as usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Direction {
+    Outgoing,
+    Incoming,
 }
 
-/// Manages active file transfers (sending and receiving).
+/// Why a transfer ended without the file arriving.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum FailReason {
+    #[error("declined")]
+    Declined,
+    #[error("cancelled")]
+    Cancelled,
+    #[error("cancelled by the other side")]
+    CancelledByPeer,
+    #[error("connection lost")]
+    Disconnected,
+    #[error("the other side stopped responding")]
+    Stalled,
+    #[error("the received file is damaged")]
+    Corrupted,
+    #[error("the same file is already being received")]
+    Duplicate,
+    #[error("the other side broke the protocol")]
+    Protocol,
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<std::io::Error> for FailReason {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
+}
+
+/// Something the user of the node should know about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferEvent {
+    /// A peer wants to send a file and waits for a decision.
+    Offered {
+        peer: PeerId,
+        id: TransferId,
+        name: String,
+        size: u64,
+    },
+    Progress {
+        peer: PeerId,
+        id: TransferId,
+        direction: Direction,
+        done: u64,
+        total: u64,
+    },
+    /// The file arrived in full. `path` is the source or the saved file.
+    Completed {
+        peer: PeerId,
+        id: TransferId,
+        direction: Direction,
+        path: PathBuf,
+    },
+    Failed {
+        peer: PeerId,
+        id: TransferId,
+        direction: Direction,
+        reason: FailReason,
+    },
+}
+
+/// What the node has to do on behalf of a transfer.
+#[derive(Debug)]
+pub enum Output {
+    Send { peer: PeerId, msg_type: MessageType, payload: Bytes },
+    Event(TransferEvent),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Key {
+    pub peer: PeerId,
+    pub id: TransferId,
+    pub direction: Direction,
+}
+
+/// Input of a running transfer.
+#[derive(Debug)]
+pub(crate) enum Signal {
+    Accepted {
+        next_chunk: u32,
+    },
+    Acked {
+        next_chunk: u32,
+    },
+    Chunk(FileChunk),
+    Completed,
+    /// End now for the given reason.
+    Stop(FailReason),
+}
+
+/// Handle through which a running transfer talks to the outside.
+#[derive(Clone)]
+pub(crate) struct Link {
+    pub key: Key,
+    output: mpsc::UnboundedSender<Output>,
+}
+
+impl Link {
+    pub fn send(&self, msg_type: MessageType, payload: Bytes) {
+        let _ = self.output.send(Output::Send { peer: self.key.peer, msg_type, payload });
+    }
+
+    fn event(&self, event: TransferEvent) {
+        let _ = self.output.send(Output::Event(event));
+    }
+
+    /// Report how a transfer ended, and tell the peer if it does not know yet.
+    pub fn finish(&self, result: Result<PathBuf, FailReason>) {
+        let Key { peer, id, direction } = self.key;
+        match result {
+            Ok(path) => self.event(TransferEvent::Completed { peer, id, direction, path }),
+            Err(reason) => {
+                debug!(%id, %reason, "transfer failed");
+                let peer_knows = matches!(
+                    reason,
+                    FailReason::Declined | FailReason::CancelledByPeer | FailReason::Disconnected
+                );
+                if !peer_knows {
+                    self.send(MessageType::FileCancel, FileRef { id }.encode());
+                }
+                self.event(TransferEvent::Failed { peer, id, direction, reason });
+            }
+        }
+    }
+}
+
+/// Emits progress events, but not more often than anyone can read them.
+pub(crate) struct Progress {
+    link: Link,
+    total: u64,
+    last: Option<Instant>,
+}
+
+impl Progress {
+    pub fn new(link: Link, total: u64) -> Self {
+        Self { link, total, last: None }
+    }
+
+    pub fn update(&mut self, done: u64) {
+        let due = self.last.is_none_or(|last| last.elapsed() >= Duration::from_millis(100));
+        if due || done == self.total {
+            self.last = Some(Instant::now());
+            let Key { peer, id, direction } = self.link.key;
+            let total = self.total;
+            self.link.event(TransferEvent::Progress { peer, id, direction, done, total });
+        }
+    }
+}
+
+enum Entry {
+    /// Incoming offer the user has not decided on.
+    Offered(FileOffer),
+    Running {
+        signals: mpsc::Sender<Signal>,
+        /// Hash of the file being received.
+        receiving: Option<[u8; 32]>,
+    },
+}
+
+/// All transfers of a node.
+///
+/// Methods return immediately, the work happens in one task per transfer.
+/// They must be called within a tokio runtime.
 pub struct TransferManager {
-    active_transfers: Arc<DashMap<TransferId, TransferState>>,
-    frame_tx: mpsc::UnboundedSender<(SocketAddr, Frame)>,
     download_dir: PathBuf,
+    output: mpsc::UnboundedSender<Output>,
+    entries: HashMap<Key, Entry>,
 }
 
 impl TransferManager {
-    /// Create a new TransferManager.
-    pub fn new(download_dir: PathBuf, frame_tx: mpsc::UnboundedSender<(SocketAddr, Frame)>) -> Self {
-        std::fs::create_dir_all(&download_dir).unwrap_or_default();
-        Self {
-            active_transfers: Arc::new(DashMap::new()),
-            frame_tx,
-            download_dir,
-        }
+    /// Received files are placed in `download_dir`, which is created on demand.
+    pub fn new(download_dir: PathBuf) -> (Self, mpsc::UnboundedReceiver<Output>) {
+        let (output, outputs) = mpsc::unbounded_channel();
+        (Self { download_dir, output, entries: HashMap::new() }, outputs)
     }
 
-    /// Snapshot of all active transfers for telemetry/UI.
-    pub fn snapshot_transfers(&self) -> Vec<(TransferId, String, u32, u32, bool)> {
-        let mut snapshot = Vec::new();
-        for entry in self.active_transfers.iter() {
-            let id = *entry.key();
-            let state = entry.value();
-            match state {
-                TransferState::Sending(s) => {
-                    snapshot.push((id, "sending".to_string(), s.total_chunks, s.current_chunk_idx, true));
-                }
-                TransferState::Receiving(r) => {
-                    snapshot.push((id, r.file_path.file_name().unwrap_or_default().to_string_lossy().to_string(), r.total_chunks, r.received_chunks, false));
-                }
+    fn link(&self, key: Key) -> Link {
+        Link { key, output: self.output.clone() }
+    }
+
+    fn start(&mut self, key: Key, receiving: Option<[u8; 32]>) -> mpsc::Receiver<Signal> {
+        // Finished transfers have dropped their receiver.
+        self.entries.retain(
+            |_, entry| !matches!(entry, Entry::Running { signals, .. } if signals.is_closed()),
+        );
+        let (signals, inbox) = mpsc::channel(QUEUE);
+        self.entries.insert(key, Entry::Running { signals, receiving });
+        inbox
+    }
+
+    /// Offer a file to a peer.
+    pub fn send_file(&mut self, peer: PeerId, path: PathBuf) -> TransferId {
+        let id = TransferId(rand::random());
+        let key = Key { peer, id, direction: Direction::Outgoing };
+        let inbox = self.start(key, None);
+        let link = self.link(key);
+        tokio::spawn(async move {
+            let result = send::run(&link, &path, inbox).await;
+            link.finish(result.map(|()| path));
+        });
+        id
+    }
+
+    /// Accept an offer. Returns `false` if there is no such offer.
+    pub fn accept(&mut self, peer: PeerId, id: TransferId) -> bool {
+        let key = Key { peer, id, direction: Direction::Incoming };
+        let offer = match self.entries.remove(&key) {
+            Some(Entry::Offered(offer)) => offer,
+            Some(running) => {
+                self.entries.insert(key, running);
+                return false;
             }
-        }
-        snapshot
-    }
-
-    /// Initiate a file send offer to a peer.
-    /// This is a blocking operation due to initial Merkle hash calculation.
-    pub fn offer_file(
-        &self,
-        peer: SocketAddr,
-        file_path: &Path,
-        chunk_size: u32,
-    ) -> Result<TransferId, TransferError> {
-        let file = File::open(file_path)?;
-        let metadata = file.metadata()?;
-        let file_size = metadata.len();
-
-        info!("Calculating Merkle Root for {}...", file_path.display());
-        let file_hash = calculate_file_hash(file_path, chunk_size)?;
-        let total_chunks = compute_total_chunks(file_size, chunk_size);
-
-        let mmap = unsafe { MmapOptions::new().map(&file)? };
-
-        // Generate random transfer ID
-        let mut id_bytes = [0u8; 16];
-        getrandom::fill(&mut id_bytes).unwrap_or_default();
-        let transfer_id = TransferId::from_bytes(id_bytes);
-
-        let file_name = file_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-
-        let offer = FileOffer::new(transfer_id, file_name, file_size, chunk_size, file_hash)
-            .map_err(|_| TransferError::InvalidState)?;
-
-        let state = SendingState {
-            file_map: mmap,
-            bitfield: vec![0xff; bitmap_len(total_chunks)], // Assume all missing initially
-            credits: 0,
-            chunk_size,
-            total_chunks,
-            current_chunk_idx: 0,
-            peer,
+            None => return false,
         };
-
-        self.active_transfers
-            .insert(transfer_id, TransferState::Sending(state));
-
-        // Send FileOffer frame
-        let frame = Frame::new(
-            MessageType::FileOffer,
-            Flags::empty(),
-            0,
-            bytes::Bytes::from(offer.encode()),
-        );
-        let _ = self.frame_tx.send((peer, frame));
-
-        info!(
-            "Offered file {} to peer {}. Transfer ID: {:?}",
-            file_path.display(),
-            peer,
-            transfer_id
-        );
-
-        Ok(transfer_id)
+        let link = self.link(key);
+        let duplicate = self.entries.values().any(|entry| {
+            matches!(entry, Entry::Running { signals, receiving }
+                if *receiving == Some(offer.hash) && !signals.is_closed())
+        });
+        if duplicate {
+            link.finish(Err(FailReason::Duplicate));
+            return true;
+        }
+        let inbox = self.start(key, Some(offer.hash));
+        let dir = self.download_dir.clone();
+        tokio::spawn(async move {
+            let result = receive::run(&link, &dir, &offer, inbox).await;
+            link.finish(result);
+        });
+        true
     }
 
-    /// Process an incoming FileOffer.
-    pub fn handle_offer(&self, peer: SocketAddr, offer: FileOffer) -> Result<(), TransferError> {
-        info!(
-            "Received file offer: {} ({} bytes) from {}",
-            offer.file_name, offer.file_size, peer
-        );
-
-        let path = self.download_dir.join(&offer.file_name);
-
-        // Pre-allocate the file on disk
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&path)?;
-        file.set_len(offer.file_size)?;
-
-        let mmap = unsafe { MmapOptions::new().map_mut(&file)? };
-
-        let state = ReceivingState {
-            file_map: mmap,
-            expected_root: offer.file_hash,
-            bitfield: vec![0xff; bitmap_len(offer.total_chunks)], // 1s mean missing
-            chunk_size: offer.chunk_size,
-            total_chunks: offer.total_chunks,
-            received_chunks: 0,
-            file_path: path,
-            peer,
-        };
-
-        self.active_transfers
-            .insert(offer.transfer_id, TransferState::Receiving(state));
-
-        // Send FileAccept
-        let accept = ceky_protocol::transfer::FileAccept::new(
-            offer.transfer_id,
-            vec![0xff; bitmap_len(offer.total_chunks)],
-        );
-        let frame = Frame::new(
-            MessageType::FileAccept,
-            Flags::empty(),
-            0,
-            bytes::Bytes::from(accept.encode()),
-        );
-        let _ = self.frame_tx.send((peer, frame));
-
-        // Send initial CreditUpdate (e.g. 50 chunks window)
-        // For simplicity, we encode the credits in payload as little-endian u32
-        let credits: u32 = 50;
-        let frame = Frame::new(
-            MessageType::CreditUpdate,
-            Flags::empty(),
-            0, // Request ID doesn't matter here, or we could use it for transfer_id but we don't have enough space.
-               // We will use payload for transfer_id + credits.
-            bytes::Bytes::from({
-                let mut buf = Vec::new();
-                buf.extend_from_slice(offer.transfer_id.as_bytes());
-                buf.extend_from_slice(&credits.to_le_bytes());
-                buf
-            }),
-        );
-        let _ = self.frame_tx.send((peer, frame));
-
-        Ok(())
-    }
-
-    /// Process an incoming FileAccept.
-    pub fn handle_accept(&self, accept: FileAccept) -> Result<(), TransferError> {
-        if let Some(mut transfer) = self.active_transfers.get_mut(&accept.transfer_id) {
-            if let TransferState::Sending(ref mut state) = *transfer {
-                info!("Transfer {} accepted by peer", accept.transfer_id.to_u128());
-                state.bitfield = accept.missing_bitmap;
-                // We don't start pumping here. We wait for CreditUpdate to grant us credits.
-                return Ok(());
+    /// Decline an offer, or stop a transfer that is already running.
+    /// Returns `false` if there is nothing to stop.
+    pub fn cancel(&mut self, peer: PeerId, id: TransferId) -> bool {
+        let mut found = false;
+        for direction in [Direction::Incoming, Direction::Outgoing] {
+            let key = Key { peer, id, direction };
+            match self.entries.remove(&key) {
+                Some(Entry::Offered(_)) => {
+                    self.link(key).send(MessageType::FileReject, FileRef { id }.encode());
+                    found = true;
+                }
+                Some(Entry::Running { signals, .. }) => {
+                    found |= stop(signals, FailReason::Cancelled);
+                }
+                None => {}
             }
         }
-        Err(TransferError::NotFound)
+        found
     }
 
-    /// Process incoming CreditUpdate.
-    pub fn handle_credit_update(
-        &self,
-        transfer_id: TransferId,
-        credits: u32,
-    ) -> Result<(), TransferError> {
-        if let Some(mut transfer) = self.active_transfers.get_mut(&transfer_id) {
-            if let TransferState::Sending(ref mut state) = *transfer {
-                state.credits += credits;
-                debug!(
-                    "Received {} credits for transfer {}. Total: {}",
-                    credits,
-                    transfer_id.to_u128(),
-                    state.credits
-                );
+    /// End everything involving a peer that is no longer connected.
+    pub fn peer_disconnected(&mut self, peer: PeerId) {
+        let gone: Vec<_> = self.entries.extract_if(|key, _| key.peer == peer).collect();
+        for (key, entry) in gone {
+            match entry {
+                Entry::Offered(_) => self.link(key).finish(Err(FailReason::Disconnected)),
+                Entry::Running { signals, .. } => {
+                    stop(signals, FailReason::Disconnected);
+                }
             }
         }
-        
-        // Pump send loop
-        self.pump_send(transfer_id);
-        
-        Ok(())
     }
 
-    /// Process an incoming FileChunk.
-    pub fn handle_chunk(&self, chunk: FileChunk) -> Result<(), TransferError> {
-        let mut completed = false;
-        let mut peer = None;
-
-        if let Some(mut transfer) = self.active_transfers.get_mut(&chunk.transfer_id) {
-            if let TransferState::Receiving(ref mut state) = *transfer {
-                peer = Some(state.peer);
-                // Verify hash
-                let calculated_hash = hash_chunk(&chunk.data);
-                if calculated_hash != chunk.chunk_hash {
-                    warn!("Chunk hash mismatch for index {}", chunk.chunk_index);
-                    // Send NACK
-                    let ack = FileChunkAck {
-                        transfer_id: chunk.transfer_id,
-                        chunk_index: chunk.chunk_index,
-                        status: ChunkAckStatus::BadHash,
-                    };
-                    let frame = Frame::new(
-                        MessageType::FileChunkAck,
-                        Flags::empty(),
-                        0,
-                        bytes::Bytes::from(ack.encode()),
-                    );
-                    let _ = self.frame_tx.send((state.peer, frame));
-                    return Err(TransferError::BadHash);
-                }
-
-                // Write data to mmap via pointer arithmetic (zero-copy from network buffer into disk cache)
-                let start = (chunk.chunk_index * state.chunk_size) as usize;
-                let end = start + chunk.data.len();
-                if end <= state.file_map.len() {
-                    state.file_map[start..end].copy_from_slice(&chunk.data);
-                    
-                    // Mark as received in bitfield
-                    bitmap_set_missing(&mut state.bitfield, chunk.chunk_index, false);
-                    state.received_chunks += 1;
-
-                    // Send ACK
-                    let ack = FileChunkAck {
-                        transfer_id: chunk.transfer_id,
-                        chunk_index: chunk.chunk_index,
-                        status: ChunkAckStatus::Ok,
-                    };
-                    let frame = Frame::new(
-                        MessageType::FileChunkAck,
-                        Flags::empty(),
-                        0,
-                        bytes::Bytes::from(ack.encode()),
-                    );
-                    let _ = self.frame_tx.send((state.peer, frame));
-
-                    // Send credit update every chunk or batch to keep sliding window moving
-                    let credit_msg = {
-                        let mut buf = Vec::new();
-                        buf.extend_from_slice(chunk.transfer_id.as_bytes());
-                        buf.extend_from_slice(&1u32.to_le_bytes()); // Give 1 credit back
-                        buf
-                    };
-                    let frame = Frame::new(
-                        MessageType::CreditUpdate,
-                        Flags::empty(),
-                        0,
-                        bytes::Bytes::from(credit_msg),
-                    );
-                    let _ = self.frame_tx.send((state.peer, frame));
-
-                    if state.received_chunks == state.total_chunks {
-                        completed = true;
-                    }
+    /// Process a file message from a connected peer.
+    pub fn handle(
+        &mut self,
+        peer: PeerId,
+        msg_type: MessageType,
+        payload: Bytes,
+    ) -> Result<(), DecodeError> {
+        use Direction::{Incoming, Outgoing};
+        match msg_type {
+            MessageType::FileOffer => self.handle_offer(peer, FileOffer::decode(payload)?),
+            MessageType::FileAccept => {
+                let FileProgress { id, next_chunk } = FileProgress::decode(payload)?;
+                self.signal(Key { peer, id, direction: Outgoing }, Signal::Accepted { next_chunk });
+            }
+            MessageType::FileChunkAck => {
+                let FileProgress { id, next_chunk } = FileProgress::decode(payload)?;
+                self.signal(Key { peer, id, direction: Outgoing }, Signal::Acked { next_chunk });
+            }
+            MessageType::FileChunk => {
+                let chunk = FileChunk::decode(payload)?;
+                let key = Key { peer, id: chunk.id, direction: Incoming };
+                self.signal(key, Signal::Chunk(chunk));
+            }
+            MessageType::FileComplete => {
+                let id = FileRef::decode(payload)?.id;
+                self.signal(Key { peer, id, direction: Outgoing }, Signal::Completed);
+            }
+            MessageType::FileReject => {
+                let id = FileRef::decode(payload)?.id;
+                let key = Key { peer, id, direction: Outgoing };
+                self.signal(key, Signal::Stop(FailReason::Declined));
+            }
+            MessageType::FileCancel => {
+                let id = FileRef::decode(payload)?.id;
+                for direction in [Incoming, Outgoing] {
+                    self.handle_cancel(Key { peer, id, direction });
                 }
             }
-        } else {
-            return Err(TransferError::NotFound);
-        }
-
-        if completed {
-            info!("Transfer {} completed successfully!", chunk.transfer_id.to_u128());
-            // Sync mmap to disk
-            if let Some(mut transfer) = self.active_transfers.get_mut(&chunk.transfer_id) {
-                if let TransferState::Receiving(ref mut state) = *transfer {
-                    let _ = state.file_map.flush();
-                }
-            }
-            self.active_transfers.remove(&chunk.transfer_id);
-            // Optionally send FileComplete message
-            if let Some(p) = peer {
-                let complete = ceky_protocol::transfer::FileComplete {
-                    transfer_id: chunk.transfer_id,
-                    file_hash: [0u8; FILE_HASH_LEN], // We could re-hash the file, but chunk hashes were validated
-                };
-                let frame = Frame::new(
-                    MessageType::FileComplete,
-                    Flags::empty(),
-                    0,
-                    bytes::Bytes::from(complete.encode()),
-                );
-                let _ = self.frame_tx.send((p, frame));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Process incoming FileChunkAck.
-    pub fn handle_chunk_ack(&self, ack: FileChunkAck) -> Result<(), TransferError> {
-        if let Some(mut transfer) = self.active_transfers.get_mut(&ack.transfer_id) {
-            if let TransferState::Sending(ref mut state) = *transfer {
-                if ack.status == ChunkAckStatus::BadHash {
-                    // Mark as missing to retransmit
-                    bitmap_set_missing(&mut state.bitfield, ack.chunk_index, true);
-                    
-                    // Rewind if necessary to retransmit sooner, or just let the loop find it later
-                    if ack.chunk_index < state.current_chunk_idx {
-                        state.current_chunk_idx = ack.chunk_index;
-                    }
-                }
-                
-                // Keep pumping
-                self.pump_send(ack.transfer_id);
-            }
+            other => debug!(%other, "not a file message"),
         }
         Ok(())
     }
 
-    /// Pump sending chunks based on available credits and missing bitfield.
-    pub fn pump_send(&self, transfer_id: TransferId) {
-        if let Some(mut transfer) = self.active_transfers.get_mut(&transfer_id) {
-            if let TransferState::Sending(ref mut state) = *transfer {
-                while state.credits > 0 && state.current_chunk_idx < state.total_chunks {
-                    if bitmap_is_missing(&state.bitfield, state.current_chunk_idx) {
-                        let start = (state.current_chunk_idx * state.chunk_size) as usize;
-                        let end = std::cmp::min(
-                            start + state.chunk_size as usize,
-                            state.file_map.len(),
-                        );
-                        let data_slice = &state.file_map[start..end];
+    fn handle_offer(&mut self, peer: PeerId, offer: FileOffer) {
+        let id = offer.id;
+        let key = Key { peer, id, direction: Direction::Incoming };
+        let open = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| key.peer == peer && matches!(entry, Entry::Offered(_)))
+            .count();
+        if open >= MAX_OPEN_OFFERS || self.entries.contains_key(&key) {
+            self.link(key).send(MessageType::FileReject, FileRef { id }.encode());
+            return;
+        }
+        let name = file_name::sanitize(&offer.name);
+        self.link(key).event(TransferEvent::Offered { peer, id, name, size: offer.size });
+        self.entries.insert(key, Entry::Offered(offer));
+    }
 
-                        let chunk_hash = hash_chunk(data_slice);
-                        let chunk = FileChunk {
-                            transfer_id,
-                            chunk_index: state.current_chunk_idx,
-                            chunk_hash,
-                            data: bytes::Bytes::copy_from_slice(data_slice),
-                        };
-
-                        let frame = Frame::new(
-                            MessageType::FileChunk,
-                            Flags::empty(),
-                            0,
-                            bytes::Bytes::from(chunk.encode()),
-                        );
-                        
-                        let _ = self.frame_tx.send((state.peer, frame));
-                        state.credits -= 1;
-                        
-                        debug!(
-                            "Sent chunk {} for transfer {}. Credits remaining: {}",
-                            state.current_chunk_idx,
-                            transfer_id.to_u128(),
-                            state.credits
-                        );
-                    }
-                    state.current_chunk_idx += 1;
-                }
-                
-                // If we finished all chunks and have no missing bits to check, we might be done.
-                // The receiver will send FileComplete when they get everything.
+    fn handle_cancel(&mut self, key: Key) {
+        match self.entries.remove(&key) {
+            Some(Entry::Offered(_)) => self.link(key).finish(Err(FailReason::CancelledByPeer)),
+            Some(Entry::Running { signals, .. }) => {
+                stop(signals, FailReason::CancelledByPeer);
             }
+            None => {}
         }
     }
+
+    fn signal(&mut self, key: Key, signal: Signal) {
+        if let Some(Entry::Running { signals, .. }) = self.entries.get(&key)
+            && let Err(mpsc::error::TrySendError::Full(_)) = signals.try_send(signal)
+        {
+            // The peer ignores the window. Dropping the sender ends the task.
+            self.entries.remove(&key);
+        }
+    }
+}
+
+/// Ask a transfer to stop, even if its queue is full right now.
+/// Returns `false` if it had already ended.
+fn stop(signals: mpsc::Sender<Signal>, reason: FailReason) -> bool {
+    if signals.is_closed() {
+        return false;
+    }
+    tokio::spawn(async move { signals.send(Signal::Stop(reason)).await });
+    true
 }
