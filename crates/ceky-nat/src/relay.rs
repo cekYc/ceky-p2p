@@ -1,398 +1,175 @@
-//! Relay service for symmetric NAT fallback.
-//!
-//! When direct hole punching fails (symmetric NAT), traffic is
-//! forwarded through a relay node (SuperNode). The relay enforces
-//! bandwidth limits and session timeouts to prevent abuse.
+//! Bookkeeping for a node that forwards traffic between two of its peers.
 //!
 //! ```text
-//! Peer A ──────► Relay (SuperNode) ──────► Peer B
-//!        encrypted          forwarded           encrypted
+//! Alice ─────► relay ─────► Bob
+//!       end-to-end encrypted, the relay only sees who talks to whom
 //! ```
+//!
+//! [`RelayTable`] decides whether a message may be forwarded. It keeps one
+//! peer from occupying the relay and forgets circuits nobody uses.
 
-use crate::NatError;
 use ceky_crypto::PeerId;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use thiserror::Error;
 
-/// Relay session configuration.
 #[derive(Debug, Clone)]
-pub struct RelayConfig {
-    /// Maximum bandwidth per session (bytes/sec).
-    pub max_bandwidth_bps: u64,
-    /// Session timeout (no traffic).
+pub struct RelayLimits {
+    /// Circuits open at the same time.
+    pub max_circuits: usize,
+    /// Circuits a single peer may open.
+    pub max_circuits_per_peer: usize,
+    /// Circuits without traffic for this long are closed.
     pub idle_timeout: Duration,
-    /// Maximum session duration.
-    pub max_duration: Duration,
-    /// Maximum concurrent relay sessions.
-    pub max_sessions: usize,
 }
 
-impl Default for RelayConfig {
+impl Default for RelayLimits {
     fn default() -> Self {
         Self {
-            max_bandwidth_bps: 512 * 1024, // 512 KB/s per session
-            idle_timeout: Duration::from_secs(60),
-            max_duration: Duration::from_secs(3600), // 1 hour max
-            max_sessions: 100,
+            max_circuits: 256,
+            max_circuits_per_peer: 32,
+            idle_timeout: Duration::from_secs(120),
         }
     }
 }
 
-/// A single relay session between two peers.
-#[derive(Debug, Clone)]
-pub struct RelaySession {
-    /// Unique session ID.
-    pub session_id: u64,
-    /// Peer A.
-    pub peer_a: RelayPeer,
-    /// Peer B.
-    pub peer_b: RelayPeer,
-    /// When this session was created.
-    pub created_at: Instant,
-    /// Last time traffic passed through.
-    pub last_activity: Instant,
-    /// Total bytes relayed (A→B + B→A).
-    pub bytes_relayed: u64,
-    /// Session state.
-    pub state: RelaySessionState,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RelayRefused {
+    #[error("the relay is at capacity")]
+    Full,
+    #[error("the peer has too many open circuits")]
+    TooManyForPeer,
 }
 
-/// State of a relay session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RelaySessionState {
-    /// Waiting for peer B to accept.
-    Pending,
-    /// Both peers connected, relaying traffic.
-    Active,
-    /// Session closed.
-    Closed,
+/// A circuit, named by who opened it, towards whom, and the opener's own id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Circuit {
+    opener: PeerId,
+    target: PeerId,
+    id: u64,
 }
 
-/// A peer in a relay session.
-#[derive(Debug, Clone)]
-pub struct RelayPeer {
-    pub peer_id: PeerId,
-    pub addr: SocketAddr,
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
+/// Circuits currently forwarded by this node.
+#[derive(Debug, Default)]
+pub struct RelayTable {
+    limits: RelayLimits,
+    last_used: HashMap<Circuit, Instant>,
 }
 
-impl RelayPeer {
-    pub fn new(peer_id: PeerId, addr: SocketAddr) -> Self {
-        Self {
-            peer_id,
-            addr,
-            bytes_sent: 0,
-            bytes_received: 0,
-        }
-    }
-}
-
-/// Relay service managing multiple relay sessions.
-pub struct RelayService {
-    config: RelayConfig,
-    sessions: HashMap<u64, RelaySession>,
-    next_session_id: u64,
-}
-
-impl RelayService {
-    /// Create a new relay service.
-    pub fn new(config: RelayConfig) -> Self {
-        Self {
-            config,
-            sessions: HashMap::new(),
-            next_session_id: 1,
-        }
+impl RelayTable {
+    pub fn new(limits: RelayLimits) -> Self {
+        Self { limits, last_used: HashMap::new() }
     }
 
-    /// Create with default config.
-    pub fn with_defaults() -> Self {
-        Self::new(RelayConfig::default())
+    /// Number of open circuits.
+    pub fn len(&self) -> usize {
+        self.last_used.len()
     }
 
-    /// Request a new relay session between two peers.
-    pub fn create_session(
+    pub fn is_empty(&self) -> bool {
+        self.last_used.is_empty()
+    }
+
+    /// Check and record a message `from` one peer `to` another.
+    /// The first message opens the circuit, on behalf of its sender.
+    pub fn forward(
         &mut self,
-        peer_a_id: PeerId,
-        peer_a_addr: SocketAddr,
-        peer_b_id: PeerId,
-        peer_b_addr: SocketAddr,
-    ) -> Result<u64, NatError> {
-        // Check capacity
-        if self.sessions.len() >= self.config.max_sessions {
-            // Try to clean up expired sessions first
-            self.cleanup_expired();
-
-            if self.sessions.len() >= self.config.max_sessions {
-                return Err(NatError::RelayRefused {
-                    reason: "relay at capacity".into(),
-                });
+        from: PeerId,
+        to: PeerId,
+        id: u64,
+        now: Instant,
+    ) -> Result<(), RelayRefused> {
+        let outbound = Circuit { opener: from, target: to, id };
+        let inbound = Circuit { opener: to, target: from, id };
+        for circuit in [outbound, inbound] {
+            if let Some(last_used) = self.last_used.get_mut(&circuit) {
+                *last_used = now;
+                return Ok(());
             }
         }
 
-        let session_id = self.next_session_id;
-        self.next_session_id += 1;
-
-        let now = Instant::now();
-        let session = RelaySession {
-            session_id,
-            peer_a: RelayPeer::new(peer_a_id, peer_a_addr),
-            peer_b: RelayPeer::new(peer_b_id, peer_b_addr),
-            created_at: now,
-            last_activity: now,
-            bytes_relayed: 0,
-            state: RelaySessionState::Pending,
-        };
-
-        self.sessions.insert(session_id, session);
-        debug!(session_id = session_id, "relay session created");
-
-        Ok(session_id)
-    }
-
-    /// Activate a pending session (peer B accepted).
-    pub fn activate_session(&mut self, session_id: u64) -> Result<(), NatError> {
-        let session = self.sessions.get_mut(&session_id).ok_or(NatError::RelayRefused {
-            reason: format!("session {session_id} not found"),
-        })?;
-
-        if session.state != RelaySessionState::Pending {
-            return Err(NatError::RelayRefused {
-                reason: format!("session {session_id} not in pending state"),
-            });
+        if self.last_used.len() >= self.limits.max_circuits {
+            return Err(RelayRefused::Full);
         }
-
-        session.state = RelaySessionState::Active;
-        session.last_activity = Instant::now();
-        info!(session_id = session_id, "relay session activated");
+        let opened = self.last_used.keys().filter(|c| c.opener == from).count();
+        if opened >= self.limits.max_circuits_per_peer {
+            return Err(RelayRefused::TooManyForPeer);
+        }
+        self.last_used.insert(outbound, now);
         Ok(())
     }
 
-    /// Record bytes relayed through a session.
-    pub fn record_relay(
-        &mut self,
-        session_id: u64,
-        bytes: u64,
-        from_a: bool,
-    ) -> Result<(), NatError> {
-        let session = self.sessions.get_mut(&session_id).ok_or(NatError::RelayRefused {
-            reason: format!("session {session_id} not found"),
-        })?;
-
-        if session.state != RelaySessionState::Active {
-            return Err(NatError::RelayRefused {
-                reason: "session not active".into(),
-            });
-        }
-
-        // Check bandwidth limit (only after warmup period to avoid
-        // false positives from sub-millisecond elapsed times)
-        let elapsed = session.created_at.elapsed();
-        if elapsed.as_secs() >= 1 {
-            let bps = session.bytes_relayed as f64 / elapsed.as_secs_f64();
-            if bps > self.config.max_bandwidth_bps as f64 {
-                return Err(NatError::RelayRefused {
-                    reason: "bandwidth limit exceeded".into(),
-                });
-            }
-        }
-
-        session.bytes_relayed += bytes;
-        session.last_activity = Instant::now();
-
-        if from_a {
-            session.peer_a.bytes_sent += bytes;
-            session.peer_b.bytes_received += bytes;
-        } else {
-            session.peer_b.bytes_sent += bytes;
-            session.peer_a.bytes_received += bytes;
-        }
-
-        Ok(())
+    /// Close a circuit, whichever of the two peers opened it.
+    pub fn close(&mut self, a: PeerId, b: PeerId, id: u64) {
+        self.last_used.remove(&Circuit { opener: a, target: b, id });
+        self.last_used.remove(&Circuit { opener: b, target: a, id });
     }
 
-    /// Close a relay session.
-    pub fn close_session(&mut self, session_id: u64) {
-        if let Some(session) = self.sessions.get_mut(&session_id) {
-            session.state = RelaySessionState::Closed;
-            debug!(
-                session_id = session_id,
-                bytes_relayed = session.bytes_relayed,
-                "relay session closed"
-            );
-        }
+    /// Close every circuit of a peer that left.
+    /// Returns the other end and id of each, so they can be told.
+    pub fn close_all(&mut self, peer: PeerId) -> Vec<(PeerId, u64)> {
+        self.last_used
+            .extract_if(|c, _| c.opener == peer || c.target == peer)
+            .map(|(c, _)| (if c.opener == peer { c.target } else { c.opener }, c.id))
+            .collect()
     }
 
-    /// Get session info.
-    pub fn get_session(&self, session_id: u64) -> Option<&RelaySession> {
-        self.sessions.get(&session_id)
-    }
-
-    /// Get the forwarding address for a packet from a specific peer.
-    pub fn get_forward_addr(
-        &self,
-        session_id: u64,
-        from_peer: &PeerId,
-    ) -> Option<SocketAddr> {
-        let session = self.sessions.get(&session_id)?;
-        if session.state != RelaySessionState::Active {
-            return None;
-        }
-
-        if session.peer_a.peer_id == *from_peer {
-            Some(session.peer_b.addr)
-        } else if session.peer_b.peer_id == *from_peer {
-            Some(session.peer_a.addr)
-        } else {
-            None
-        }
-    }
-
-    /// Clean up expired and closed sessions.
-    pub fn cleanup_expired(&mut self) -> usize {
-        let idle_timeout = self.config.idle_timeout;
-        let max_duration = self.config.max_duration;
-
-        let expired: Vec<u64> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| {
-                s.state == RelaySessionState::Closed
-                    || s.last_activity.elapsed() > idle_timeout
-                    || s.created_at.elapsed() > max_duration
-            })
-            .map(|(id, _)| *id)
-            .collect();
-
-        let count = expired.len();
-        for id in expired {
-            self.sessions.remove(&id);
-        }
-
-        if count > 0 {
-            debug!(count = count, "cleaned up expired relay sessions");
-        }
-        count
-    }
-
-    /// Number of active sessions.
-    pub fn active_sessions(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|s| s.state == RelaySessionState::Active)
-            .count()
-    }
-
-    /// Total sessions (all states).
-    pub fn total_sessions(&self) -> usize {
-        self.sessions.len()
+    /// Drop circuits that have been idle for too long.
+    pub fn expire(&mut self, now: Instant) {
+        let timeout = self.limits.idle_timeout;
+        self.last_used.retain(|_, last_used| now.duration_since(*last_used) < timeout);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
 
     fn peer(byte: u8) -> PeerId {
         PeerId::from_bytes([byte; 32])
     }
 
-    fn addr(port: u16) -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+    #[test]
+    fn one_circuit_serves_both_directions() {
+        let mut table = RelayTable::default();
+        let now = Instant::now();
+        table.forward(peer(1), peer(2), 7, now).unwrap();
+        table.forward(peer(2), peer(1), 7, now).unwrap();
+        assert_eq!(table.len(), 1);
+        table.close(peer(2), peer(1), 7);
+        assert!(table.is_empty());
     }
 
     #[test]
-    fn create_and_activate_session() {
-        let mut relay = RelayService::with_defaults();
-
-        let session_id = relay
-            .create_session(peer(1), addr(9001), peer(2), addr(9002))
-            .unwrap();
-
-        assert_eq!(relay.total_sessions(), 1);
-        let session = relay.get_session(session_id).unwrap();
-        assert_eq!(session.state, RelaySessionState::Pending);
-
-        relay.activate_session(session_id).unwrap();
-        let session = relay.get_session(session_id).unwrap();
-        assert_eq!(session.state, RelaySessionState::Active);
+    fn limits_apply_to_the_opener_only() {
+        let limits =
+            RelayLimits { max_circuits: 3, max_circuits_per_peer: 2, ..Default::default() };
+        let mut table = RelayTable::new(limits);
+        let now = Instant::now();
+        table.forward(peer(1), peer(2), 1, now).unwrap();
+        table.forward(peer(1), peer(2), 2, now).unwrap();
+        assert_eq!(table.forward(peer(1), peer(3), 3, now), Err(RelayRefused::TooManyForPeer));
+        // Existing circuits keep working, and the target may open its own.
+        table.forward(peer(1), peer(2), 2, now).unwrap();
+        table.forward(peer(2), peer(1), 9, now).unwrap();
+        assert_eq!(table.forward(peer(3), peer(1), 1, now), Err(RelayRefused::Full));
     }
 
     #[test]
-    fn relay_forwarding() {
-        let mut relay = RelayService::with_defaults();
+    fn departed_peers_and_idle_circuits_are_removed() {
+        let mut table = RelayTable::default();
+        let start = Instant::now();
+        table.forward(peer(1), peer(2), 1, start).unwrap();
+        table.forward(peer(3), peer(1), 2, start).unwrap();
+        table.forward(peer(2), peer(3), 3, start).unwrap();
 
-        let id = relay
-            .create_session(peer(1), addr(9001), peer(2), addr(9002))
-            .unwrap();
-        relay.activate_session(id).unwrap();
+        let mut closed = table.close_all(peer(1));
+        closed.sort();
+        assert_eq!(closed, [(peer(2), 1), (peer(3), 2)]);
 
-        // Peer A sends → should forward to Peer B's address
-        let fwd = relay.get_forward_addr(id, &peer(1));
-        assert_eq!(fwd, Some(addr(9002)));
-
-        // Peer B sends → should forward to Peer A's address
-        let fwd = relay.get_forward_addr(id, &peer(2));
-        assert_eq!(fwd, Some(addr(9001)));
-
-        // Unknown peer → None
-        let fwd = relay.get_forward_addr(id, &peer(3));
-        assert_eq!(fwd, None);
-    }
-
-    #[test]
-    fn record_relay_bytes() {
-        let mut relay = RelayService::with_defaults();
-
-        let id = relay
-            .create_session(peer(1), addr(9001), peer(2), addr(9002))
-            .unwrap();
-        relay.activate_session(id).unwrap();
-
-        relay.record_relay(id, 1024, true).unwrap();
-        relay.record_relay(id, 512, false).unwrap();
-
-        let session = relay.get_session(id).unwrap();
-        assert_eq!(session.bytes_relayed, 1536);
-        assert_eq!(session.peer_a.bytes_sent, 1024);
-        assert_eq!(session.peer_b.bytes_sent, 512);
-    }
-
-    #[test]
-    fn capacity_limit() {
-        let config = RelayConfig {
-            max_sessions: 2,
-            ..Default::default()
-        };
-        let mut relay = RelayService::new(config);
-
-        relay.create_session(peer(1), addr(9001), peer(2), addr(9002)).unwrap();
-        relay.create_session(peer(3), addr(9003), peer(4), addr(9004)).unwrap();
-
-        // Third should fail
-        let result = relay.create_session(peer(5), addr(9005), peer(6), addr(9006));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn close_and_cleanup() {
-        let mut relay = RelayService::with_defaults();
-
-        let id1 = relay
-            .create_session(peer(1), addr(9001), peer(2), addr(9002))
-            .unwrap();
-        let _id2 = relay
-            .create_session(peer(3), addr(9003), peer(4), addr(9004))
-            .unwrap();
-
-        relay.close_session(id1);
-        assert_eq!(relay.total_sessions(), 2);
-
-        let cleaned = relay.cleanup_expired();
-        assert_eq!(cleaned, 1); // Only the closed one
-        assert_eq!(relay.total_sessions(), 1);
+        table.expire(start + Duration::from_secs(60));
+        assert_eq!(table.len(), 1);
+        table.expire(start + Duration::from_secs(600));
+        assert!(table.is_empty());
     }
 }

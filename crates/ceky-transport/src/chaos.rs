@@ -1,12 +1,12 @@
 //! Chaos engineering middleware for testing network resilience.
-//! 
+//!
 //! Only compiled when the `chaos` feature is enabled.
 
+use rand::Rng;
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::io;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use rand::Rng;
 use tracing::debug;
 
 /// Wraps an AsyncRead + AsyncWrite stream and injects chaos (latency, corruption, drops).
@@ -21,9 +21,9 @@ impl<S> ChaosStream<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
-            drop_probability: 0.005,      // 0.5% chance to drop connection entirely
-            corrupt_probability: 0.001,   // 0.1% chance to corrupt a read
-            latency_probability: 0.05,    // 5% chance to inject artificial Pending (latency)
+            drop_probability: 0.005, // 0.5% chance to drop connection entirely
+            corrupt_probability: 0.001, // 0.1% chance to corrupt a read
+            latency_probability: 0.05, // 5% chance to inject artificial Pending (latency)
         }
     }
 }
@@ -106,54 +106,5 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ChaosStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// Wraps a UdpSocket (or similar) to inject chaos.
-/// Note: Since UdpSocket doesn't implement AsyncRead/AsyncWrite directly in Tokio,
-/// we provide an async method wrapper instead.
-pub struct ChaosSocket {
-    inner: tokio::net::UdpSocket,
-    drop_probability: f64,
-}
-
-impl ChaosSocket {
-    pub fn new(inner: tokio::net::UdpSocket) -> Self {
-        Self {
-            inner,
-            drop_probability: 0.10, // 10% packet loss for UDP
-        }
-    }
-
-    pub fn inner(&self) -> &tokio::net::UdpSocket {
-        &self.inner
-    }
-
-    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, std::net::SocketAddr)> {
-        loop {
-            let res = self.inner.recv_from(buf).await;
-            let mut rng = rand::thread_rng();
-            if res.is_ok() && rng.gen_bool(self.drop_probability) {
-                debug!("Chaos: Simulating UDP packet drop on receive");
-                continue; // drop packet, try next
-            }
-            return res;
-        }
-    }
-
-    pub async fn send_to(&self, buf: &[u8], target: std::net::SocketAddr) -> io::Result<usize> {
-        let drop = {
-            let mut rng = rand::thread_rng();
-            rng.gen_bool(self.drop_probability)
-        };
-        if drop {
-            debug!("Chaos: Simulating UDP packet drop on send");
-            return Ok(buf.len()); // Pretend it was sent
-        }
-        self.inner.send_to(buf, target).await
-    }
-    
-    pub fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
-        self.inner.local_addr()
     }
 }

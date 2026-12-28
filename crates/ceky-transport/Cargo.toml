@@ -1,28 +1,22 @@
 [package]
 name = "ceky-transport"
-description = "TCP/UDP transport layer with connection pooling for cekyP2P"
+description = "Framed TCP connections for cekyP2P"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 ceky-protocol.workspace = true
-bytes.workspace = true
+rand = { workspace = true, optional = true }
+thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-tokio-stream = "0.1"
-futures = "0.3"
-dashmap.workspace = true
-crossbeam.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "macros"] }
-
-[dependencies.rand]
-workspace = true
-optional = true
+futures.workspace = true
 
 [features]
-default = []
-chaos = ["dep:rand"]
+# Inject connection drops, latency and corruption into every TCP stream.
+chaos = ["dep:rand", "dep:tracing"]

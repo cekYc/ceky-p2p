@@ -20,18 +20,17 @@
 //! └──────────────────────────────────────────┘
 //! ```
 
-pub mod bootstrap;
+pub mod lookup;
 pub mod peer_info;
 pub mod routing;
-pub mod operations;
-pub mod supernode;
 pub mod storage;
+pub mod supernode;
 
-pub use bootstrap::BootstrapManager;
+pub use lookup::{Candidate, IterativeLookup};
 pub use peer_info::{PeerInfo, PeerScore, PeerState};
 pub use routing::RoutingTable;
-pub use supernode::SuperNodeManager;
 pub use storage::{PersistentStore, StoredEntry};
+pub use supernode::SuperNodeManager;
 
 use thiserror::Error;
 
@@ -40,12 +39,6 @@ use thiserror::Error;
 pub enum DhtError {
     #[error("routing table full for bucket {bucket}")]
     BucketFull { bucket: usize },
-
-    #[error("peer not found: {peer_id}")]
-    PeerNotFound { peer_id: String },
-
-    #[error("lookup failed: {reason}")]
-    LookupFailed { reason: String },
 
     #[error("store failed: {reason}")]
     StoreFailed { reason: String },

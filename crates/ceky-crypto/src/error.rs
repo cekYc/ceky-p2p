@@ -2,35 +2,31 @@
 
 use thiserror::Error;
 
-/// Errors from the cryptographic subsystem.
 #[derive(Debug, Error)]
 pub enum CryptoError {
-    #[error("handshake failed: {reason}")]
-    HandshakeFailed { reason: String },
+    #[error("malformed handshake message")]
+    MalformedHandshake,
 
-    #[error("handshake in unexpected state: expected {expected}, got {got}")]
-    InvalidHandshakeState { expected: String, got: String },
-
-    #[error("decryption failed: ciphertext is invalid or tampered")]
+    #[error("decryption failed: data was tampered with or the key is wrong")]
     DecryptionFailed,
 
-    #[error("invalid signature: peer identity verification failed")]
-    InvalidSignature,
+    #[error("the peer could not prove its identity")]
+    InvalidIdentityProof,
 
-    #[error("invalid peer ID: {reason}")]
-    InvalidPeerId { reason: String },
+    #[error("the peer sent a degenerate public key")]
+    WeakPublicKey,
 
-    #[error("nonce overflow: session must be rekeyed")]
-    NonceOverflow,
+    #[error("invalid peer ID: expected 64 hexadecimal characters")]
+    InvalidPeerId,
 
-    #[error("replay attack detected: nonce {nonce} already seen")]
-    ReplayDetected { nonce: u64 },
+    #[error("message {nonce} was already received")]
+    Replayed { nonce: u64 },
 
-    #[error("key generation failed: {reason}")]
-    KeyGenerationFailed { reason: String },
+    #[error("session exhausted its nonces and must be re-established")]
+    NonceExhausted,
 
-    #[error("serialization error: {0}")]
-    Serialization(String),
+    #[error("identity file is damaged: expected 64 bytes, found {len}")]
+    DamagedIdentityFile { len: usize },
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -1,18 +1,14 @@
 [package]
 name = "ceky-nat"
-description = "NAT traversal with hole punching and relay fallback for cekyP2P"
+description = "NAT detection, hole punching and relay bookkeeping for cekyP2P"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
-ceky-protocol.workspace = true
-ceky-transport.workspace = true
 ceky-crypto.workspace = true
-bytes.workspace = true
-tokio.workspace = true
 rand.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "macros"] }

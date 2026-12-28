@@ -1,205 +1,243 @@
-use axum::{
-    extract::{State, WebSocketUpgrade, ws::{Message, WebSocket}},
-    http::StatusCode,
-    response::IntoResponse,
-    routing::{get, post},
-    Json, Router,
-    middleware::{self, Next},
-    http::Request,
-    body::Body,
-};
-use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+//! HTTP and WebSocket API for controlling the node from other programs.
+//!
+//! Listens on localhost only. Every request needs the API key as a bearer
+//! token, so neither other local users nor web pages can use it.
+
+use crate::monitor::Monitor;
+use anyhow::{Context, Result};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header::AUTHORIZATION};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ceky_node::{NodeError, PeerAddress, PeerId, TransferId};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
-use tracing::info;
+use tokio::sync::broadcast::error::RecvError;
+use tracing::{error, info};
 
-use ceky_telemetry::GlobalMetrics;
-use ceky_crypto::Identity;
+type Api = State<Arc<Monitor>>;
+type ApiResult = Result<Json<Value>, ApiError>;
 
-/// Commands sent from the API to the main event loop.
-#[derive(Debug)]
-pub enum ApiCommand {
-    Connect(SocketAddr),
-    ConnectPeerId(String),
-    SendFile {
-        target: SocketAddr,
-        file_path: PathBuf,
-    },
-    SendMessage {
-        target: SocketAddr,
-        message: String,
-    },
-    SendMessagePeerId {
-        target: String,
-        message: String,
-    },
-}
-
-/// Shared state for all API endpoints.
-pub struct ApiState {
-    pub metrics: Arc<GlobalMetrics>,
-    pub identity: Arc<Identity>,
-    pub tcp_addr: SocketAddr,
-    pub udp_addr: SocketAddr,
-    pub api_key: Option<String>,
-    pub command_tx: mpsc::UnboundedSender<ApiCommand>,
-    pub event_tx: broadcast::Sender<serde_json::Value>,
-}
-
-#[derive(Serialize)]
-pub struct StatusResponse {
-    pub peer_id: String,
-    pub tcp_addr: String,
-    pub udp_addr: String,
-    pub active_connections: usize,
-    pub dht_active_peers: usize,
-    pub dht_total_peers: usize,
-}
-
-#[derive(Serialize)]
-pub struct MetricsResponse {
-    pub tx_bytes: usize,
-    pub rx_bytes: usize,
-    pub tx_rate: usize,
-    pub rx_rate: usize,
-    pub transfers: Vec<ceky_telemetry::TransferProgress>,
-}
-
-#[derive(Deserialize)]
-pub struct ConnectRequest {
-    pub peer_addr: String,
-}
-
-#[derive(Deserialize)]
-pub struct TransferRequest {
-    pub target_peer: String,
-    pub file_path: String,
-}
-
-/// Start the Axum API server.
-pub async fn start_api_server(
+/// Bind the API port. The returned future runs the server.
+pub async fn serve(
     port: u16,
-    state: Arc<ApiState>,
-) -> anyhow::Result<()> {
+    key: String,
+    monitor: Arc<Monitor>,
+) -> Result<impl Future<Output = ()>> {
+    let expected: Arc<str> = format!("Bearer {key}").into();
     let app = Router::new()
-        .route("/api/status", get(get_status))
-        .route("/api/metrics", get(get_metrics))
-        .route("/api/peers/connect", post(connect_peer))
+        .route("/api/status", get(status))
+        .route("/api/metrics", get(metrics))
+        .route("/api/peers", get(peers))
+        .route("/api/peers/connect", post(connect))
+        .route("/api/messages/send", post(send_message))
         .route("/api/transfers/send", post(send_file))
-        .route("/ws/events", get(ws_handler))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
-        .with_state(state);
+        .route("/api/transfers/accept", post(accept_file))
+        .route("/api/transfers/cancel", post(cancel_file))
+        .route("/ws/events", get(events))
+        .layer(middleware::from_fn_with_state(expected, authorize))
+        .with_state(monitor);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    info!("Starting API server on http://{}", addr);
-
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
-
-    Ok(())
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot open the API on {addr}"))?;
+    info!("HTTP API on http://{addr}");
+    Ok(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            error!(error = %e, "HTTP API stopped");
+        }
+    })
 }
 
-/// Middleware to check API key (Bearer token).
-async fn auth_middleware(
-    State(state): State<Arc<ApiState>>,
-    req: Request<Body>,
-    next: Next,
-) -> Result<impl IntoResponse, StatusCode> {
-    if let Some(expected_key) = &state.api_key {
-        let auth_header = req.headers().get("Authorization");
-        let is_valid = match auth_header {
-            Some(value) => {
-                let s = value.to_str().unwrap_or("");
-                s == format!("Bearer {}", expected_key)
-            }
-            None => false,
+async fn authorize(State(expected): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let given = request.headers().get(AUTHORIZATION).map_or(&[][..], |value| value.as_bytes());
+    if !constant_time_eq(given, expected.as_bytes()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
+}
+
+/// Compare without revealing through timing how much of the key was right.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (a, b)| diff | (a ^ b)) == 0
+}
+
+/// Errors are returned as `{"error": "..."}` with a fitting status code.
+struct ApiError(StatusCode, String);
+
+impl From<NodeError> for ApiError {
+    fn from(e: NodeError) -> Self {
+        let status = match e {
+            NodeError::UnknownTransfer => StatusCode::NOT_FOUND,
+            NodeError::NotConnected | NodeError::Unreachable => StatusCode::CONFLICT,
+            NodeError::NotAcknowledged => StatusCode::GATEWAY_TIMEOUT,
+            NodeError::Stopped => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::BAD_REQUEST,
         };
-
-        if !is_valid {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        Self(status, e.to_string())
     }
-    Ok(next.run(req).await)
 }
 
-async fn get_status(State(state): State<Arc<ApiState>>) -> Json<StatusResponse> {
-    Json(StatusResponse {
-        peer_id: state.identity.peer_id.to_string(),
-        tcp_addr: state.tcp_addr.to_string(),
-        udp_addr: state.udp_addr.to_string(),
-        active_connections: state.metrics.active_tcp_connections.load(std::sync::atomic::Ordering::Relaxed),
-        dht_active_peers: state.metrics.dht_active_peers.load(std::sync::atomic::Ordering::Relaxed),
-        dht_total_peers: state.metrics.dht_total_peers.load(std::sync::atomic::Ordering::Relaxed),
-    })
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
 }
 
-async fn get_metrics(State(state): State<Arc<ApiState>>) -> Json<MetricsResponse> {
-    let transfers = if let Ok(lock) = state.metrics.transfers.read() {
-        lock.clone()
-    } else {
-        Vec::new()
+fn parse<T: FromStr>(value: &str, what: &str) -> Result<T, ApiError> {
+    value
+        .parse()
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, format!("invalid {what}: {value:?}")))
+}
+
+async fn status(State(monitor): Api) -> ApiResult {
+    let stats = monitor.node.stats().await?;
+    Ok(Json(json!({
+        "peer_id": monitor.node.peer_id().to_string(),
+        "address": monitor.node.address().await.to_string(),
+        "tcp_addr": monitor.node.listen_addr().to_string(),
+        "active_connections": stats.peers.len(),
+        "known_nodes": stats.known_nodes,
+        "nat": stats.nat.map(|nat| nat.nat_type.to_string()),
+        "external_ip": stats.nat.map(|nat| nat.external.ip().to_string()),
+    })))
+}
+
+async fn metrics(State(monitor): Api) -> ApiResult {
+    let stats = monitor.node.stats().await?;
+    let transfers: Vec<_> = monitor
+        .transfers()
+        .into_iter()
+        .map(|(id, t)| {
+            json!({
+                "id": id, "file_name": t.name, "sending": t.sending,
+                "done": t.done, "total": t.total,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "tx_bytes": stats.bytes_sent,
+        "rx_bytes": stats.bytes_received,
+        "relayed_circuits": stats.relayed_circuits,
+        "transfers": transfers,
+    })))
+}
+
+async fn peers(State(monitor): Api) -> ApiResult {
+    let stats = monitor.node.stats().await?;
+    let to_json = |info: &ceky_node::PeerInfo| {
+        json!({
+            "peer_id": info.peer.to_string(),
+            "path": info.path.to_string(),
+            "direct": info.path.is_direct(),
+        })
     };
-
-    Json(MetricsResponse {
-        tx_bytes: state.metrics.tx_bytes.load(std::sync::atomic::Ordering::Relaxed),
-        rx_bytes: state.metrics.rx_bytes.load(std::sync::atomic::Ordering::Relaxed),
-        tx_rate: state.metrics.tx_rate.load(std::sync::atomic::Ordering::Relaxed),
-        rx_rate: state.metrics.rx_rate.load(std::sync::atomic::Ordering::Relaxed),
-        transfers,
-    })
+    Ok(Json(stats.peers.iter().map(to_json).collect()))
 }
 
-async fn connect_peer(
-    State(state): State<Arc<ApiState>>,
-    Json(req): Json<ConnectRequest>,
-) -> Result<StatusCode, StatusCode> {
-    match req.peer_addr.parse::<SocketAddr>() {
-        Ok(addr) => {
-            let _ = state.command_tx.send(ApiCommand::Connect(addr));
-            Ok(StatusCode::ACCEPTED)
-        }
-        Err(_) => Err(StatusCode::BAD_REQUEST),
+#[derive(Deserialize)]
+struct ConnectRequest {
+    /// `ip:port` of a node, or a peer address / peer id.
+    peer_addr: String,
+}
+
+/// Connecting happens in the background and is reported as an event.
+async fn connect(
+    State(monitor): Api,
+    Json(request): Json<ConnectRequest>,
+) -> Result<StatusCode, ApiError> {
+    if let Ok(addr) = request.peer_addr.parse::<SocketAddr>() {
+        monitor.node.add_seed(addr).await?;
+    } else {
+        monitor.node.track(request.peer_addr.parse::<PeerAddress>()?).await?;
     }
+    Ok(StatusCode::ACCEPTED)
 }
 
-async fn send_file(
-    State(state): State<Arc<ApiState>>,
-    Json(req): Json<TransferRequest>,
-) -> Result<StatusCode, StatusCode> {
-    match req.target_peer.parse::<SocketAddr>() {
-        Ok(addr) => {
-            let _ = state.command_tx.send(ApiCommand::SendFile {
-                target: addr,
-                file_path: PathBuf::from(req.file_path),
-            });
-            Ok(StatusCode::ACCEPTED)
-        }
-        Err(_) => Err(StatusCode::BAD_REQUEST),
-    }
+#[derive(Deserialize)]
+struct MessageRequest {
+    peer: String,
+    message: String,
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<ApiState>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(|socket| handle_socket(socket, state))
+/// Returns once the other side has confirmed the message.
+async fn send_message(State(monitor): Api, Json(request): Json<MessageRequest>) -> ApiResult {
+    let peer: PeerId = parse(&request.peer, "peer id")?;
+    monitor.node.send(peer, request.message.into()).await?;
+    Ok(Json(json!({ "delivered": true })))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: Arc<ApiState>) {
-    let mut rx = state.event_tx.subscribe();
-    
-    // Welcome message
-    let welcome = serde_json::json!({ "event": "connected", "peer_id": state.identity.peer_id.to_string() });
-    if socket.send(Message::Text(welcome.to_string())).await.is_err() {
+#[derive(Deserialize)]
+struct FileRequest {
+    peer: String,
+    file_path: PathBuf,
+}
+
+async fn send_file(State(monitor): Api, Json(request): Json<FileRequest>) -> ApiResult {
+    let peer: PeerId = parse(&request.peer, "peer id")?;
+    let id = monitor.node.send_file(peer, request.file_path).await?;
+    Ok(Json(json!({ "id": id.to_string() })))
+}
+
+#[derive(Deserialize)]
+struct TransferRequest {
+    peer: String,
+    id: String,
+}
+
+async fn accept_file(
+    State(monitor): Api,
+    Json(request): Json<TransferRequest>,
+) -> Result<StatusCode, ApiError> {
+    let id: TransferId = parse(&request.id, "transfer id")?;
+    monitor.node.accept_file(parse(&request.peer, "peer id")?, id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn cancel_file(
+    State(monitor): Api,
+    Json(request): Json<TransferRequest>,
+) -> Result<StatusCode, ApiError> {
+    let id: TransferId = parse(&request.id, "transfer id")?;
+    monitor.node.cancel_file(parse(&request.peer, "peer id")?, id).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn events(State(monitor): Api, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.on_upgrade(move |socket| forward_events(socket, monitor))
+}
+
+async fn forward_events(mut socket: WebSocket, monitor: Arc<Monitor>) {
+    let mut events = monitor.subscribe();
+    let welcome = json!({ "event": "connected", "peer_id": monitor.node.peer_id().to_string() });
+    if socket.send(Message::text(welcome.to_string())).await.is_err() {
         return;
     }
-
-    // Forward events
-    while let Ok(event) = rx.recv().await {
-        if socket.send(Message::Text(event.to_string())).await.is_err() {
-            break;
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Ok(event) => {
+                    if socket.send(Message::text(event.to_string())).await.is_err() {
+                        return;
+                    }
+                }
+                // The client was too slow and missed some events.
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            // Notices when the client goes away.
+            incoming = socket.recv() => if !matches!(incoming, Some(Ok(_))) {
+                return;
+            },
         }
     }
 }
